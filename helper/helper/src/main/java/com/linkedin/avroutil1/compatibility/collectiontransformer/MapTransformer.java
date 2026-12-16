@@ -14,6 +14,10 @@ import java.util.Map;
 
 
 public class MapTransformer {
+  private static int initialCapacity(int size) {
+    // Account for HashMap's default load factor without overflowing.
+    return (int) Math.min(Integer.MAX_VALUE, (size * 4L + 2) / 3);
+  }
 
   public static Map getUtf8Map(Object mapObj) {
     return getUtf8Map(mapObj, false);
@@ -34,7 +38,7 @@ public class MapTransformer {
     Map ret;
     if (mapObj instanceof Map) {
       Map map = (Map) mapObj;
-      ret = new HashMap(map.size());
+      ret = new HashMap(initialCapacity(map.size()));
       for (Object entry : map.entrySet()) {
         Object key = ((Map.Entry) entry).getKey();
         Object val = ((Map.Entry) entry).getValue();
@@ -63,17 +67,25 @@ public class MapTransformer {
     Map ret;
     if (mapObj instanceof Map) {
       Map map = (Map) mapObj;
-      ret = new HashMap(map.size());
+      ret = new HashMap(initialCapacity(map.size()));
+      Class<?> passthroughClass = null;
+      Class<?> stringClass = null;
       for (Object entry : map.entrySet()) {
         Object key = ((Map.Entry) entry).getKey();
         Object val = ((Map.Entry) entry).getValue();
-        if (val instanceof List) {
+        if (val == null || val.getClass() == passthroughClass) {
+          ret.put(StringConverterUtil.getString(key), val);
+        } else if (val.getClass() == stringClass) {
+          ret.put(StringConverterUtil.getString(key), val.toString());
+        } else if (val instanceof List) {
           ret.put(StringConverterUtil.getString(key), ListTransformer.getStringList((List) val));
         } else if (val instanceof Map) {
           ret.put(StringConverterUtil.getString(key), MapTransformer.getStringMap((Map) val));
         } else if (val instanceof CharSequence) {
-          ret.put(StringConverterUtil.getString(key), StringConverterUtil.getString(val));
+          stringClass = val.getClass();
+          ret.put(StringConverterUtil.getString(key), val.toString());
         } else {
+          passthroughClass = val.getClass();
           ret.put(StringConverterUtil.getString(key), val);
         }
       }
@@ -91,7 +103,7 @@ public class MapTransformer {
     Map ret;
     if (mapObj instanceof Map) {
       Map map = (Map) mapObj;
-      ret = new HashMap(map.size());
+      ret = new HashMap(initialCapacity(map.size()));
       for (Object entry : map.entrySet()) {
         Object key = ((Map.Entry) entry).getKey();
         Object val = ((Map.Entry) entry).getValue();
@@ -118,19 +130,23 @@ public class MapTransformer {
     }
     if (mapObj instanceof Map) {
       Map map = (Map) mapObj;
-      Map ret = new HashMap(map.size());
+      Map ret = new HashMap(initialCapacity(map.size()));
+      Class<?> passthroughClass = null;
       // for all elements in the map
       for(Object entry : map.entrySet()) {
         Object key = ((Map.Entry) entry).getKey();
         Object val = ((Map.Entry) entry).getValue();
         // recursively convert to Utf8 if applicable
-        if (val instanceof List) {
+        if (val == null || val.getClass() == passthroughClass) {
+          ret.put(StringConverterUtil.getUtf8(key), val);
+        } else if (val instanceof List) {
           ret.put(StringConverterUtil.getUtf8(key), ListTransformer.convertToUtf8((List) val));
         } else if (val instanceof Map) {
           ret.put(StringConverterUtil.getUtf8(key), MapTransformer.convertToUtf8((Map) val));
         } else if (val instanceof CharSequence) {
           ret.put(StringConverterUtil.getUtf8(key), StringConverterUtil.getUtf8(val));
         } else {
+          passthroughClass = val.getClass();
           ret.put(StringConverterUtil.getUtf8(key), val);
         }
       }
@@ -147,7 +163,7 @@ public class MapTransformer {
     }
     if (mapObj instanceof Map) {
       Map map = (Map) mapObj;
-      Map ret = new HashMap(map.size());
+      Map ret = new HashMap(initialCapacity(map.size()));
       // for all elements in the map
       for(Object entry : map.entrySet()) {
         Object key = ((Map.Entry) entry).getKey();

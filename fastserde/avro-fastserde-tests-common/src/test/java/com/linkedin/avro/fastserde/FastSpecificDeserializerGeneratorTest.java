@@ -20,6 +20,7 @@ import com.linkedin.avro.fastserde.generated.avro.TestEnum;
 import com.linkedin.avro.fastserde.generated.avro.TestFixed;
 import com.linkedin.avro.fastserde.generated.avro.TestRecord;
 import com.linkedin.avro.fastserde.generated.avro.UnionOfRecordsWithSameNameEnumField;
+import com.linkedin.avro.fastserde.generated.ownavro.TestDecodedStringMaps;
 import com.linkedin.avroutil1.compatibility.AvroCompatibilityHelper;
 import com.linkedin.avroutil1.compatibility.AvroRecordUtil;
 
@@ -29,6 +30,8 @@ import java.io.IOException;
 import java.net.URL;
 import java.net.URLClassLoader;
 import java.nio.ByteBuffer;
+import java.nio.file.Files;
+import java.nio.file.Paths;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -46,6 +49,7 @@ import org.apache.avro.specific.SpecificDatumReader;
 import org.apache.avro.specific.SpecificDatumWriter;
 import org.apache.avro.util.Utf8;
 import org.testng.Assert;
+import org.testng.annotations.AfterTest;
 import org.testng.annotations.BeforeTest;
 import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
@@ -59,6 +63,8 @@ public class FastSpecificDeserializerGeneratorTest {
 
   private File tempDir;
   private ClassLoader classLoader;
+  private File mapTestDir;
+  private URLClassLoader mapTestLoader;
 
   private static final List<TestFixed> EMPTY_TEST_FIXED_LIST = new ArrayList<>();
 
@@ -112,8 +118,40 @@ public class FastSpecificDeserializerGeneratorTest {
     classLoader = URLClassLoader.newInstance(new URL[]{tempDir.toURI().toURL()},
         FastSpecificDeserializerGeneratorTest.class.getClassLoader());
 
+    mapTestDir = Files.createDirectories(Paths.get("build", "map-tests")).toFile();
+    mapTestLoader = URLClassLoader.newInstance(new URL[]{mapTestDir.toURI().toURL()}, getClass().getClassLoader());
+
     // In order to test the functionality of the record split we set an unusually low number
     FastGenericDeserializerGenerator.setFieldsPerPopulationMethod(2);
+  }
+
+  @AfterTest(groups = {"deserializationTest"})
+  public void closeMapTestLoader() throws IOException {
+    mapTestLoader.close();
+  }
+
+  @Test(groups = {"deserializationTest"})
+  public void shouldReplaceMapsWhenReusingAPopulatedGeneratedRecord() throws IOException {
+    FastDeserializer<TestDecodedStringMaps> deserializer = decodedStringMapDeserializer();
+    Map<String, String> original = Collections.singletonMap("old", "value");
+    TestDecodedStringMaps reuse =
+        deserializer.deserialize(specificDataAsDecoder(new TestDecodedStringMaps(original, original)));
+    TestDecodedStringMaps replacement = new TestDecodedStringMaps(Collections.singletonMap("new", "value"), null);
+
+    TestDecodedStringMaps decoded = deserializer.deserialize(reuse, specificDataAsDecoder(replacement));
+
+    Assert.assertSame(decoded, reuse);
+    Assert.assertEquals(getField(decoded, "directMap"), Collections.singletonMap(new Utf8("new"), new Utf8("value")));
+    Assert.assertNull(getField(decoded, "nullableMap"));
+  }
+
+  private FastDeserializer<TestDecodedStringMaps> decodedStringMapDeserializer() {
+    return mapDeserializer(TestDecodedStringMaps.SCHEMA$, TestDecodedStringMaps.SCHEMA$);
+  }
+
+  private <T> FastDeserializer<T> mapDeserializer(Schema writer, Schema reader) {
+    return new FastSpecificDeserializerGenerator<T>(writer, reader, mapTestDir, mapTestLoader, null, null)
+        .generateDeserializer();
   }
 
   @Test(groups = {"deserializationTest"}, dataProvider = "SlowFastDeserializer")

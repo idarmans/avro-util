@@ -1,0 +1,9 @@
+{
+  "type": "record",
+  "name": "TestDecodedStringMaps",
+  "namespace": "com.linkedin.avro.fastserde.generated.ownavro",
+  "fields": [
+    {"name": "directMap", "type": {"type": "map", "values": "string"}},
+    {"name": "nullableMap", "type": [{"type": "map", "values": "string"}, "null"]}
+  ]
+}

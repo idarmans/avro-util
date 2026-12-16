@@ -1,5 +1,6 @@
 package com.linkedin.avro.fastserde.customized;
 
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.Map;
 
@@ -40,10 +41,13 @@ public class DatumReaderCustomization {
     }
   }
 
+  // Avro-Util record getters return Collections.unmodifiableMap views, not reusable storage.
+  private static final Class<?> UNMODIFIABLE_MAP_CLASS = Collections.unmodifiableMap(new HashMap<>()).getClass();
+
   public static final DatumReaderCustomization DEFAULT_DATUM_READER_CUSTOMIZATION = new DatumReaderCustomization.Builder()
       .setNewMapOverrideFunc((old, size) -> {
         Map retMap = null;
-        if (old instanceof Map) {
+        if (old instanceof Map && !UNMODIFIABLE_MAP_CLASS.isInstance(old)) {
           retMap = (Map)old;
           retMap.clear();
         } else {
