@@ -33,6 +33,7 @@ public class HelperConsts {
   public static final String HELPER_SIMPLE_NAME = "AvroCompatibilityHelper";
   public static final String HELPER_FQCN = "com.linkedin.avroutil1.compatibility.AvroCompatibilityHelper";
   public static final String STRING_REPRESENTATION_PROP = "avro.java.string";
+  public static final String FAST_SERDE_DECODED_UTF8_MAP_METHOD = "avroutil$adoptDecodedUtf8Map";
 
   private HelperConsts() {
     //nope

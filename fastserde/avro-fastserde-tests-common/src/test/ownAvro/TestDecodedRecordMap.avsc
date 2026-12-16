@@ -1,0 +1,15 @@
+{
+  "type": "record",
+  "name": "TestDecodedRecordMap",
+  "namespace": "com.linkedin.avro.fastserde.generated.ownavro",
+  "fields": [
+    {"name": "recordMap", "type": [
+      {"type": "map", "values": {
+        "type": "record",
+        "name": "DecodedMapValue",
+        "fields": [{"name": "value", "type": "long"}]
+      }},
+      "null"
+    ]}
+  ]
+}

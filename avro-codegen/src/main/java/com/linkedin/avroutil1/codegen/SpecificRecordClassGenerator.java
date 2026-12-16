@@ -1459,6 +1459,7 @@ public class SpecificRecordClassGenerator {
 
   private void addPutByIndexMethod(TypeSpec.Builder classBuilder, AvroRecordSchema recordSchema,
       SpecificRecordGenerationConfig config) {
+    CodeBlock.Builder decodedMapCases = CodeBlock.builder();
     int fieldIndex = 0;
     MethodSpec.Builder methodSpecBuilder = MethodSpec.methodBuilder("put")
         .addParameter(int.class, "field")
@@ -1499,16 +1500,18 @@ public class SpecificRecordClassGenerator {
                   field.getSchemaOrRef().getSchema().type(), true, config.getDefaultFieldStringRepresentation()));
         }
       } else if (config.isUtf8EncodingInPutByIndexEnabled() && SpecificRecordGeneratorUtil.isMapTransformerApplicable(field.getSchema(),!config.isUtf8EncodingEnabled())) {
-        if (config.getDefaultFieldStringRepresentation().equals(AvroJavaStringRepresentation.STRING)) {
-          switchBuilder.addStatement(
-              "case $1L: this.$2L = ($3T) com.linkedin.avroutil1.compatibility.collectiontransformer.MapTransformer.convertToString(value); break",
-              fieldIndex++, escapedFieldName, SpecificRecordGeneratorUtil.getTypeName(field.getSchemaOrRef().getSchema(),
-                  field.getSchemaOrRef().getSchema().type(), true, config.getDefaultFieldStringRepresentation()));
-        } else {
-          switchBuilder.addStatement(
-              "case $1L: this.$2L = ($3T) com.linkedin.avroutil1.compatibility.collectiontransformer.MapTransformer.convertToUtf8(value); break",
-              fieldIndex++, escapedFieldName, SpecificRecordGeneratorUtil.getTypeName(field.getSchemaOrRef().getSchema(),
-                  field.getSchemaOrRef().getSchema().type(), true, config.getDefaultFieldStringRepresentation()));
+        int mapFieldIndex = fieldIndex++;
+        TypeName mapType = SpecificRecordGeneratorUtil.getTypeName(field.getSchemaOrRef().getSchema(),
+            field.getSchemaOrRef().getSchema().type(), true, config.getDefaultFieldStringRepresentation());
+        boolean storeString = config.getDefaultFieldStringRepresentation() == AvroJavaStringRepresentation.STRING;
+        switchBuilder.addStatement(
+            "case $L: this.$L = ($T) com.linkedin.avroutil1.compatibility.collectiontransformer.MapTransformer.convertTo$L(value); break",
+            mapFieldIndex, escapedFieldName, mapType, storeString ? "String" : "Utf8");
+        if (!storeString) {
+          decodedMapCases.add("case $L:\n$>", mapFieldIndex)
+              .addStatement("this.$L = ($T) value", escapedFieldName, mapType)
+              .addStatement("return true")
+              .add("$<");
         }
       } else if (field.getSchema() != null && AvroType.UNION.equals(field.getSchema().type())) {
         switchBuilder.addStatement("case $L:", fieldIndex++);
@@ -1580,6 +1583,28 @@ public class SpecificRecordClassGenerator {
         .endControlFlow();
 
     classBuilder.addMethod(methodSpecBuilder.addCode(switchBuilder.build()).build());
+    CodeBlock cases = decodedMapCases.build();
+    if (!cases.isEmpty()) {
+      addDecodedMapHandoff(classBuilder, recordSchema, cases);
+    }
+  }
+
+  private void addDecodedMapHandoff(TypeSpec.Builder classBuilder, AvroRecordSchema recordSchema,
+      CodeBlock cases) {
+    MethodSpec.Builder method = MethodSpec.methodBuilder(HelperConsts.FAST_SERDE_DECODED_UTF8_MAP_METHOD)
+        .addJavadoc("Internal FastSerde hook. The caller must own the map and its mutable Utf8 keys and values,\n"
+            + "and ensure the contents already match what put would store.\n")
+        .addAnnotation(AnnotationSpec.builder(SuppressWarnings.class).addMember("value", "$S", "unchecked").build())
+        .addModifiers(Modifier.PUBLIC)
+        .returns(boolean.class)
+        .addParameter(int.class, "field")
+        .addParameter(Object.class, "value")
+        .beginControlFlow("if (getClass() != $L.class)", recordSchema.getSimpleName())
+        .addStatement("return false")
+        .endControlFlow()
+        .beginControlFlow("switch (field)");
+    classBuilder.addMethod(method.addCode(cases).addCode("default:\n$>").addStatement("return false")
+        .addCode("$<").endControlFlow().build());
   }
 
   private void addGetByIndexMethod(TypeSpec.Builder classBuilder, AvroRecordSchema recordSchema,

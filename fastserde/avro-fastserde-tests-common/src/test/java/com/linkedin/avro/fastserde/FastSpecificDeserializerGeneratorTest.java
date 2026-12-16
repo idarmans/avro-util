@@ -20,9 +20,12 @@ import com.linkedin.avro.fastserde.generated.avro.TestEnum;
 import com.linkedin.avro.fastserde.generated.avro.TestFixed;
 import com.linkedin.avro.fastserde.generated.avro.TestRecord;
 import com.linkedin.avro.fastserde.generated.avro.UnionOfRecordsWithSameNameEnumField;
+import com.linkedin.avro.fastserde.generated.ownavro.DecodedMapValue;
+import com.linkedin.avro.fastserde.generated.ownavro.TestDecodedRecordMap;
 import com.linkedin.avro.fastserde.generated.ownavro.TestDecodedStringMaps;
 import com.linkedin.avroutil1.compatibility.AvroCompatibilityHelper;
 import com.linkedin.avroutil1.compatibility.AvroRecordUtil;
+import com.linkedin.avroutil1.compatibility.StringConverterUtil;
 
 import java.io.ByteArrayOutputStream;
 import java.io.File;
@@ -38,6 +41,7 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Random;
 import org.apache.avro.AvroTypeException;
 import org.apache.avro.Schema;
 import org.apache.avro.generic.GenericData;
@@ -143,6 +147,119 @@ public class FastSpecificDeserializerGeneratorTest {
     Assert.assertSame(decoded, reuse);
     Assert.assertEquals(getField(decoded, "directMap"), Collections.singletonMap(new Utf8("new"), new Utf8("value")));
     Assert.assertNull(getField(decoded, "nullableMap"));
+  }
+
+  @Test(groups = {"deserializationTest"})
+  public void shouldNotOfferMapHandoffForSubclasses() {
+    DecodedStringMapsSubclass record = new DecodedStringMapsSubclass();
+    Map<Utf8, Utf8> map = new HashMap<>();
+    map.put(new Utf8("key"), new Utf8("value"));
+
+    Assert.assertFalse(DecodedMapHandoff.isSupported(record.getClass()));
+    Assert.assertFalse(record.avroutil$adoptDecodedUtf8Map(0, map));
+    Assert.assertNull(getField(record, "directMap"));
+  }
+
+  public static class DecodedStringMapsSubclass extends TestDecodedStringMaps {
+  }
+
+  @Test(groups = {"deserializationTest"})
+  public void shouldKeepPublicPutCopyingAndAcceptAnOwnedMapViaHandoff() {
+    TestDecodedStringMaps record = new TestDecodedStringMaps();
+    int field = record.getSchema().getField("directMap").pos();
+    Utf8 value = new Utf8("value");
+    Map<Utf8, Utf8> map = new HashMap<>();
+    map.put(new Utf8("key"), value);
+
+    record.put(field, map);
+    Assert.assertNotSame(getField(record, "directMap"), map);
+    Assert.assertNotSame(((Map<?, ?>) getField(record, "directMap")).get(new Utf8("key")), value);
+
+    Assert.assertTrue(DecodedMapHandoff.tryAdoptValidated(record, field, map));
+    Assert.assertSame(getField(record, "directMap"), map);
+  }
+
+  @DataProvider
+  public Object[][] utf8NormalizationBoundaries() {
+    return new Object[][]{
+        {new byte[]{(byte) 0xe0, (byte) 0x9f, (byte) 0xbf}, false},
+        {new byte[]{(byte) 0xe0, (byte) 0xa0, (byte) 0x80}, true},
+        {new byte[]{(byte) 0xed, (byte) 0x9f, (byte) 0xbf}, true},
+        {new byte[]{(byte) 0xed, (byte) 0xa0, (byte) 0x80}, false},
+        {new byte[]{(byte) 0xe2, (byte) 0x82, (byte) 0xc0}, false},
+        {new byte[]{(byte) 0xf0, (byte) 0x8f, (byte) 0xbf, (byte) 0xbf}, false},
+        {new byte[]{(byte) 0xf0, (byte) 0x90, (byte) 0x80, (byte) 0x80}, true},
+        {new byte[]{(byte) 0xf0, (byte) 0x90, 0x7f, (byte) 0x80}, false},
+        {new byte[]{(byte) 0xf0, (byte) 0x90, (byte) 0x80, (byte) 0xc0}, false},
+        {new byte[]{(byte) 0xf1, (byte) 0x80, (byte) 0x80, (byte) 0x80}, true},
+        {new byte[]{(byte) 0xf4, (byte) 0x8f, (byte) 0xbf, (byte) 0xbf}, true},
+        {new byte[]{(byte) 0xf4, (byte) 0x90, (byte) 0x80, (byte) 0x80}, false},
+        {new byte[]{(byte) 0xf5, (byte) 0x80, (byte) 0x80, (byte) 0x80}, false}
+    };
+  }
+
+  @Test(groups = {"deserializationTest"}, dataProvider = "utf8NormalizationBoundaries")
+  public void shouldRecognizeCanonicalUtf8KeysAndValues(byte[] bytes, boolean normalized) {
+    Assert.assertEquals(DecodedMapHandoff.isNormalizedEntry(new Utf8(bytes), new Utf8("value")), normalized);
+    Assert.assertEquals(DecodedMapHandoff.isNormalizedEntry(new Utf8("key"), new Utf8(bytes)), normalized);
+  }
+
+  @Test(groups = {"deserializationTest"})
+  public void shouldMatchPutNormalizationForUtf8ByteSequences() {
+    for (int first = 0; first < 256; first++) {
+      assertUtf8NormalizationMatchesPut(new Utf8(new byte[]{(byte) first}));
+      for (int second = 0; second < 256; second++) {
+        assertUtf8NormalizationMatchesPut(new Utf8(new byte[]{(byte) first, (byte) second}));
+      }
+    }
+    byte[] boundaries = {0, 0x41, 0x7f, (byte) 0x80, (byte) 0x8f, (byte) 0x90, (byte) 0x9f,
+        (byte) 0xa0, (byte) 0xbf, (byte) 0xc0, (byte) 0xc1, (byte) 0xc2, (byte) 0xdf, (byte) 0xe0,
+        (byte) 0xed, (byte) 0xef, (byte) 0xf0, (byte) 0xf4, (byte) 0xf5, (byte) 0xff};
+    Random random = new Random(0x5eed);
+    for (int sample = 0; sample < 10000; sample++) {
+      byte[] bytes = new byte[sample % 18];
+      for (int i = 0; i < bytes.length; i++) {
+        bytes[i] = boundaries[random.nextInt(boundaries.length)];
+      }
+      assertUtf8NormalizationMatchesPut(new Utf8(bytes));
+    }
+    Utf8 padded = new Utf8(new byte[]{0x41, (byte) 0xff});
+    padded.setByteLength(1);
+    assertUtf8NormalizationMatchesPut(padded);
+    Utf8 truncated = new Utf8(new byte[]{(byte) 0xf0, (byte) 0x90, (byte) 0x80, (byte) 0x80});
+    truncated.setByteLength(3);
+    assertUtf8NormalizationMatchesPut(truncated);
+  }
+
+  private static void assertUtf8NormalizationMatchesPut(Utf8 value) {
+    boolean expected = value.equals(StringConverterUtil.getUtf8(value));
+    if (DecodedMapHandoff.isNormalizedEntry(new Utf8("key"), value) != expected
+        || DecodedMapHandoff.isNormalizedEntry(value, new Utf8("value")) != expected) {
+      Assert.fail("Unexpected UTF-8 normalization for " + Arrays.toString(value.getBytes())
+          + " with byte length " + value.getByteLength());
+    }
+  }
+
+  @Test(groups = {"deserializationTest"})
+  public void shouldAdoptOwnedRecordMapWithoutCopying() {
+    TestDecodedRecordMap record = new TestDecodedRecordMap();
+    DecodedMapValue value = new DecodedMapValue();
+    Map<CharSequence, DecodedMapValue> map = new HashMap<>();
+    map.put(new Utf8("key"), value);
+
+    Assert.assertTrue(DecodedMapHandoff.tryAdoptValidated(record, 0, map));
+    Assert.assertSame(getField(record, "recordMap"), map);
+  }
+
+  @DataProvider
+  public Object[][] mapValuesRequiringNormalization() {
+    return new Object[][]{{"value"}, {Collections.singletonList(new Utf8("value"))},
+        {Collections.singletonMap("key", new Utf8("value"))}};
+  }
+
+  @Test(groups = {"deserializationTest"}, dataProvider = "mapValuesRequiringNormalization")
+  public void shouldRequireNormalizationForNonCanonicalMapValues(Object value) {
+    Assert.assertFalse(DecodedMapHandoff.isNormalizedEntry(new Utf8("key"), value));
   }
 
   private FastDeserializer<TestDecodedStringMaps> decodedStringMapDeserializer() {
