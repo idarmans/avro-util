@@ -1,0 +1,18 @@
+{
+  "type": "record",
+  "name": "MapIsNormalized1",
+  "namespace": "com.linkedin.avro.fastserde.generated.ownavro",
+  "fields": [
+    {"name": "map0", "type": {"type": "map", "values": "string"}, "default": {}},
+    {"name": "map1", "type": {"type": "map", "values": "string"}, "default": {}},
+    {"name": "map2", "type": {"type": "map", "values": "string"}, "default": {}},
+    {"name": "map3", "type": {"type": "map", "values": "string"}, "default": {}},
+    {"name": "map4", "type": {"type": "map", "values": "string"}, "default": {}},
+    {"name": "map5", "type": {"type": "map", "values": "string"}, "default": {}},
+    {"name": "map6", "type": {"type": "map", "values": "string"}, "default": {}},
+    {"name": "map7", "type": {"type": "map", "values": "string"}, "default": {}},
+    {"name": "map8", "type": {"type": "map", "values": "string"}, "default": {}},
+    {"name": "map9", "type": {"type": "map", "values": "string"}, "default": {}},
+    {"name": "map10", "type": {"type": "map", "values": "string"}, "default": {}}
+  ]
+}

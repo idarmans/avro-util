@@ -1,6 +1,7 @@
 
 package com.linkedin.avro.fastserde;
 
+import com.linkedin.avro.fastserde.customized.DatumReaderCustomization;
 import com.linkedin.avro.fastserde.generated.avro.FullRecord;
 import com.linkedin.avro.fastserde.generated.avro.InnerRecordNotNull;
 import com.linkedin.avro.fastserde.generated.avro.IntRecord;
@@ -18,15 +19,19 @@ import com.linkedin.avro.fastserde.generated.avro.StringRecord;
 import com.linkedin.avro.fastserde.generated.avro.SubRecord;
 import com.linkedin.avro.fastserde.generated.avro.TestEnum;
 import com.linkedin.avro.fastserde.generated.avro.TestFixed;
+import com.linkedin.avro.fastserde.generated.avro.TestLegacyDecodedStringMap;
 import com.linkedin.avro.fastserde.generated.avro.TestRecord;
 import com.linkedin.avro.fastserde.generated.avro.UnionOfRecordsWithSameNameEnumField;
 import com.linkedin.avro.fastserde.generated.ownavro.DecodedMapValue;
+import com.linkedin.avro.fastserde.generated.ownavro.MapIsNormalized1;
 import com.linkedin.avro.fastserde.generated.ownavro.TestDecodedRecordMap;
 import com.linkedin.avro.fastserde.generated.ownavro.TestDecodedStringMaps;
+import com.linkedin.avroutil1.compatibility.AvroCodecUtil;
 import com.linkedin.avroutil1.compatibility.AvroCompatibilityHelper;
 import com.linkedin.avroutil1.compatibility.AvroRecordUtil;
 import com.linkedin.avroutil1.compatibility.StringConverterUtil;
 
+import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.IOException;
@@ -51,6 +56,7 @@ import org.apache.avro.io.BinaryEncoder;
 import org.apache.avro.io.Decoder;
 import org.apache.avro.specific.SpecificDatumReader;
 import org.apache.avro.specific.SpecificDatumWriter;
+import org.apache.avro.specific.SpecificRecord;
 import org.apache.avro.util.Utf8;
 import org.testng.Assert;
 import org.testng.annotations.AfterTest;
@@ -122,6 +128,7 @@ public class FastSpecificDeserializerGeneratorTest {
     classLoader = URLClassLoader.newInstance(new URL[]{tempDir.toURI().toURL()},
         FastSpecificDeserializerGeneratorTest.class.getClassLoader());
 
+    // Keep MapHandoffRecord as the codegen snapshot; compile the other permutations separately.
     mapTestDir = Files.createDirectories(Paths.get("build", "map-tests")).toFile();
     mapTestLoader = URLClassLoader.newInstance(new URL[]{mapTestDir.toURI().toURL()}, getClass().getClassLoader());
 
@@ -132,6 +139,95 @@ public class FastSpecificDeserializerGeneratorTest {
   @AfterTest(groups = {"deserializationTest"})
   public void closeMapTestLoader() throws IOException {
     mapTestLoader.close();
+  }
+
+  @DataProvider
+  public Object[][] mapRoundTrips() {
+    Map<Utf8, Utf8> map = new HashMap<>();
+    map.put(new Utf8("ascii"), new Utf8("value"));
+    map.put(new Utf8("\u00e9\u20ac"), new Utf8("\ud83d\ude00"));
+    TestDecodedStringMaps strings = new TestDecodedStringMaps();
+    strings.put(0, map);
+    strings.put(1, map);
+    TestDecodedStringMaps empty = new TestDecodedStringMaps();
+    empty.put(0, Collections.emptyMap());
+    TestLegacyDecodedStringMap legacy = new TestLegacyDecodedStringMap();
+    legacy.put(0, map);
+    TestDecodedRecordMap records = new TestDecodedRecordMap();
+    records.put(0, decodedRecordMap(map));
+    // The eleventh map local must not collide with the generated record variable mapIsNormalized10.
+    MapIsNormalized1 many = new MapIsNormalized1();
+    for (Schema.Field field : many.getSchema().getFields()) {
+      many.put(field.pos(), Collections.singletonMap(new Utf8("key"), new Utf8(field.name())));
+    }
+    return new Object[][]{{strings, false}, {empty, false}, {records, false}, {many, false},
+        {legacy, false}, {legacy, true}, {strings, true}};
+  }
+
+  @Test(groups = {"deserializationTest"}, dataProvider = "mapRoundTrips")
+  public void shouldRoundTripMapFields(SpecificRecord input, boolean hideHelper) throws IOException {
+    Schema schema = input.getSchema();
+    // Both variants generate the same class name but different source.
+    File output = hideHelper
+        ? Files.createDirectories(mapTestDir.toPath().resolve("without-handoff")).toFile() : mapTestDir;
+    try (URLClassLoader loader = hideHelper ? generatedClassLoaderWithoutHandoff(output) : null) {
+      FastDeserializer<SpecificRecord> deserializer = new FastSpecificDeserializerGenerator<SpecificRecord>(
+          schema, schema, output, hideHelper ? loader : mapTestLoader, null, null).generateDeserializer();
+      SpecificRecord decoded = deserializer.deserialize(specificDataAsDecoder(input));
+      for (Schema.Field field : schema.getFields()) {
+        Assert.assertEquals(getField(decoded, field.name()), getField(input, field.name()), field.name());
+      }
+    }
+  }
+
+  @DataProvider
+  public Object[][] decodedMapSizes() {
+    return new Object[][]{{0, true}, {2, true}, {2, false}};
+  }
+
+  @Test(groups = {"deserializationTest"}, dataProvider = "decodedMapSizes")
+  public void shouldAdoptDecodedMapsWithoutCallingPut(int size, boolean nullableMapPresent) throws IOException {
+    Map<Utf8, Utf8> map = new HashMap<>();
+    for (int i = 0; i < size; i++) {
+      map.put(new Utf8("key" + i), new Utf8("\u00e9\u20ac\ud83d\ude00" + i));
+    }
+
+    byte[] payload = mapHandoffRecordBytes(map, nullableMapPresent);
+    BinaryDecoder decoder = byteArrayDecoder(payload);
+    FastDeserializer<MapHandoffRecord> deserializer = mapHandoffRecordDeserializer();
+
+    MapHandoffRecord decoded = deserializer.deserialize(decoder);
+    Arrays.fill(payload, (byte) 0);
+    byte[] replacement = mapHandoffRecordBytes(
+        Collections.singletonMap(new Utf8("later"), new Utf8("changed")), false);
+    BinaryDecoder reused = AvroCompatibilityHelper.newBinaryDecoder(replacement, 0, replacement.length, decoder);
+    Assert.assertSame(reused, decoder);
+    deserializer.deserialize(reused);
+    Arrays.fill(replacement, (byte) 0);
+
+    for (int field : new int[]{0, 2, 3}) {
+      if (field == 2 && !nullableMapPresent) {
+        Assert.assertNull(decoded.adoptedMaps[field]);
+        Assert.assertNull(decoded.get(field));
+        continue;
+      }
+      Assert.assertNotNull(decoded.adoptedMaps[field]);
+      Assert.assertSame(decoded.get(field), decoded.adoptedMaps[field]);
+      Assert.assertNull(decoded.putValues[field]);
+      Assert.assertEquals(decoded.get(field), field == 3 ? decodedRecordMap(map) : map);
+    }
+    Assert.assertEquals(decoded.get(1), 42);
+  }
+
+  @Test(groups = {"deserializationTest"})
+  public void shouldUsePutWhenReusingARecord() throws IOException {
+    MapHandoffRecord reuse = new MapHandoffRecord();
+    Map<Utf8, Utf8> map = Collections.singletonMap(new Utf8("key"), new Utf8("value"));
+    MapHandoffRecord decoded =
+        mapHandoffRecordDeserializer().deserialize(reuse, byteArrayDecoder(mapHandoffRecordBytes(map, true)));
+
+    Assert.assertSame(decoded, reuse);
+    assertMapsStoredThroughPut(decoded, map);
   }
 
   @Test(groups = {"deserializationTest"})
@@ -147,6 +243,211 @@ public class FastSpecificDeserializerGeneratorTest {
     Assert.assertSame(decoded, reuse);
     Assert.assertEquals(getField(decoded, "directMap"), Collections.singletonMap(new Utf8("new"), new Utf8("value")));
     Assert.assertNull(getField(decoded, "nullableMap"));
+  }
+
+  @Test(groups = {"deserializationTest"})
+  public void shouldNotAdoptMapsExposedByFreshRecords() throws IOException {
+    Map<Utf8, Utf8> map = Collections.singletonMap(new Utf8("key"), new Utf8("value"));
+    Schema schema = SharedMapHandoffRecord.SCHEMA$;
+    try {
+      FastDeserializer<SharedMapHandoffRecord> deserializer = mapDeserializer(schema, schema);
+      SharedMapHandoffRecord decoded = deserializer.deserialize(byteArrayDecoder(mapHandoffRecordBytes(map, true)));
+
+      Assert.assertNull(decoded.adoptedMaps[0]);
+      Assert.assertNotSame(decoded.get(0), SharedMapHandoffRecord.SHARED_MAP);
+      Assert.assertEquals(SharedMapHandoffRecord.SHARED_MAP, map);
+      SharedMapHandoffRecord.SHARED_MAP.get(new Utf8("key")).getBytes()[0] = 'X';
+      SharedMapHandoffRecord.SHARED_MAP.clear();
+      Assert.assertEquals(decoded.get(0), map);
+      Assert.assertNotNull(decoded.adoptedMaps[2]);
+      Assert.assertNotNull(decoded.adoptedMaps[3]);
+    } finally {
+      SharedMapHandoffRecord.SHARED_MAP.clear();
+    }
+  }
+
+  @Test(groups = {"deserializationTest"})
+  public void shouldUsePutForNonBinaryDecoders() throws IOException {
+    Decoder decoder = AvroCompatibilityHelper.newCompatibleJsonDecoder(MapHandoffRecord.SCHEMA$,
+        "{\"directMap\":{\"key\":\"value\"},\"filler\":42,"
+            + "\"nullableMap\":{\"map\":{\"key\":\"value\"}},\"recordMap\":{\"key\":{\"value\":42}}}");
+    Map<Utf8, Utf8> map = Collections.singletonMap(new Utf8("key"), new Utf8("value"));
+
+    MapHandoffRecord decoded = mapHandoffRecordDeserializer().deserialize(decoder);
+
+    assertMapsStoredThroughPut(decoded, map);
+  }
+
+  @Test(groups = {"deserializationTest"})
+  public void shouldNotRetainStorageExposedToBufferedStreams() throws IOException {
+    char[] text = new char[64 * 1024];
+    Arrays.fill(text, 'a');
+    Map<Utf8, Utf8> map = Collections.singletonMap(new Utf8("key"), new Utf8(new String(text)));
+    TestDecodedStringMaps input = new TestDecodedStringMaps();
+    input.put(0, map);
+    byte[] payload = AvroCodecUtil.serializeBinary(input);
+    List<byte[]> destinations = new ArrayList<>();
+    ByteArrayInputStream stream = new ByteArrayInputStream(payload) {
+      @Override
+      public synchronized int read(byte[] target, int offset, int length) {
+        int read = super.read(target, offset, length);
+        if (read > 0) {
+          destinations.add(target);
+        }
+        return read;
+      }
+    };
+    BinaryDecoder array = byteArrayDecoder(new byte[0]);
+    Assert.assertTrue(DecodedMapHandoff.isByteArrayDecoder(array));
+    BinaryDecoder decoder = AvroCompatibilityHelper.newBinaryDecoder(stream, true, array);
+    Assert.assertSame(decoder, array);
+    Assert.assertEquals(decoder.getClass(), BinaryDecoder.class);
+    Assert.assertFalse(DecodedMapHandoff.isByteArrayDecoder(decoder));
+
+    TestDecodedStringMaps decoded = decodedStringMapDeserializer().deserialize(decoder);
+
+    Assert.assertTrue(destinations.stream().anyMatch(target -> target.length >= text.length));
+    for (byte[] target : destinations) {
+      Arrays.fill(target, (byte) 'X');
+    }
+    Assert.assertEquals(getField(decoded, "directMap"), map);
+    Assert.assertSame(AvroCompatibilityHelper.newBinaryDecoder(payload, 0, payload.length, decoder), decoder);
+    Assert.assertTrue(DecodedMapHandoff.isByteArrayDecoder(decoder));
+  }
+
+  @Test(groups = {"deserializationTest"})
+  public void shouldUsePutForReaderOnlyMapDefaults() throws IOException {
+    Schema reader = MapIsNormalized1.SCHEMA$;
+    Schema writer = Schema.createRecord(reader.getName(), null, reader.getNamespace(), false);
+    writer.setFields(Collections.emptyList());
+    FastDeserializer<MapIsNormalized1> deserializer = mapDeserializer(writer, reader);
+    MapIsNormalized1 decoded = deserializer.deserialize(AvroCompatibilityHelper.newBinaryDecoder(new byte[0]));
+    for (Schema.Field field : reader.getFields()) {
+      Assert.assertEquals(getField(decoded, field.name()), Collections.emptyMap());
+    }
+  }
+
+  @Test(groups = {"deserializationTest"})
+  public void shouldUsePutForMapDefaultWhileAdoptingWriterMap() throws IOException {
+    Schema writer = AvroCompatibilityHelper.newSchema(MapHandoffRecord.SCHEMA$).removeField("directMap").build();
+    Schema.Field directMap = AvroCompatibilityHelper.newField(MapHandoffRecord.SCHEMA$.getField("directMap"))
+        .setDefault(Collections.singletonMap("source", "default")).build();
+    Schema reader = AvroCompatibilityHelper.newSchema(writer).addField(0, directMap).build();
+    Map<Utf8, Utf8> supplied = Collections.singletonMap(new Utf8("source"), new Utf8("writer"));
+    GenericData.Record input = new GenericData.Record(writer);
+    input.put("filler", 42);
+    input.put("nullableMap", supplied);
+    input.put("recordMap", Collections.emptyMap());
+
+    FastDeserializer<MapHandoffRecord> deserializer = mapDeserializer(writer, reader);
+    MapHandoffRecord decoded = deserializer.deserialize(genericDataAsDecoder(input, writer));
+
+    Assert.assertNull(decoded.adoptedMaps[0]);
+    Assert.assertEquals(decoded.putValues[0], Collections.singletonMap(new Utf8("source"), new Utf8("default")));
+    Assert.assertSame(decoded.get(0), decoded.putValues[0]);
+    Assert.assertNull(decoded.putValues[2]);
+    Assert.assertEquals(decoded.adoptedMaps[2], supplied);
+    Assert.assertSame(decoded.get(2), decoded.adoptedMaps[2]);
+  }
+
+  private static void assertMapsStoredThroughPut(MapHandoffRecord record, Map<Utf8, Utf8> expected) {
+    for (int field : new int[]{0, 2, 3}) {
+      Assert.assertNull(record.adoptedMaps[field]);
+      Assert.assertNotNull(record.putValues[field]);
+      Assert.assertEquals(record.get(field), field == 3 ? decodedRecordMap(expected) : expected);
+    }
+    Assert.assertEquals(record.get(1), 42);
+  }
+
+  @DataProvider
+  public Object[][] duplicateMapKeys() {
+    return new Object[][]{{false}, {true}};
+  }
+
+  @Test(groups = {"deserializationTest"}, dataProvider = "duplicateMapKeys")
+  public void shouldKeepMapValidationStateAcrossBlocksAndFields(boolean duplicateKey) throws IOException {
+    String secondKey = duplicateKey ? "key" : "other";
+    Utf8[] values = {new Utf8(new byte[]{(byte) 0xff}), new Utf8("value")};
+    Map<Utf8, Utf8> valid = Collections.singletonMap(new Utf8("key"), new Utf8("value"));
+    MapHandoffRecord decoded = decodeMapBlocks(valid, encoder -> {
+      for (int i = 0; i < values.length; i++) {
+        encoder.setItemCount(1);
+        encoder.startItem();
+        encoder.writeString(new Utf8(i == 0 ? "key" : secondKey));
+        encoder.writeString(values[i]);
+      }
+    });
+
+    Assert.assertNull(decoded.adoptedMaps[0]);
+    Assert.assertNotNull(decoded.putValues[0]);
+    Assert.assertEquals(((Map<?, ?>) decoded.get(0)).size(), duplicateKey ? 1 : 2);
+    Assert.assertEquals(((Map<?, ?>) decoded.get(0)).get(new Utf8(secondKey)), new Utf8("value"));
+    Assert.assertEquals(decoded.get(1), 42);
+    Assert.assertNotNull(decoded.adoptedMaps[2]);
+    Assert.assertSame(decoded.get(2), decoded.adoptedMaps[2]);
+    Assert.assertEquals(decoded.get(2), valid);
+    Assert.assertNotNull(decoded.adoptedMaps[3]);
+    Assert.assertSame(decoded.get(3), decoded.adoptedMaps[3]);
+  }
+
+  @Test(groups = {"deserializationTest"})
+  public void shouldUsePutWhenDuplicateKeysOverstateCapacityHint() throws IOException {
+    MapHandoffRecord decoded = decodeMapBlocks(null, encoder -> {
+      encoder.setItemCount(1024);
+      for (int i = 0; i < 1024; i++) {
+        encoder.startItem();
+        encoder.writeString(new Utf8("key"));
+        encoder.writeString(new Utf8("value" + i));
+      }
+    });
+
+    Assert.assertNull(decoded.adoptedMaps[0]);
+    Assert.assertNotNull(decoded.putValues[0]);
+    Assert.assertEquals(decoded.get(0), Collections.singletonMap(new Utf8("key"), new Utf8("value1023")));
+    Assert.assertEquals(decoded.get(1), 42);
+    Assert.assertNotNull(decoded.adoptedMaps[3]);
+  }
+
+  @Test(groups = {"deserializationTest"})
+  public void shouldNormalizeMalformedUtf8BeforeStoringDecodedMap() throws IOException {
+    Map<Utf8, Utf8> malformed = new HashMap<>();
+    malformed.put(new Utf8(new byte[]{(byte) 0xff}), new Utf8("first"));
+    malformed.put(new Utf8(new byte[]{(byte) 0xfe}), new Utf8("second"));
+    malformed.put(new Utf8("badValue"), new Utf8(new byte[]{(byte) 0xed, (byte) 0xa0, (byte) 0x80}));
+    DatumReaderCustomization legacy = new DatumReaderCustomization.Builder()
+        .setNewMapOverrideFunc(DatumReaderCustomization.DEFAULT_DATUM_READER_CUSTOMIZATION.getNewMapOverrideFunc())
+        .build();
+    FastDeserializer<TestDecodedStringMaps> deserializer = decodedStringMapDeserializer();
+    byte[] payload = encode(encoder -> {
+      writeUtf8Map(encoder, malformed);
+      writeNullableUtf8Map(encoder, malformed);
+    });
+    TestDecodedStringMaps decoded = deserializer.deserialize(byteArrayDecoder(payload));
+    TestDecodedStringMaps expected = deserializer.deserialize(null, byteArrayDecoder(payload), legacy);
+
+    Assert.assertEquals(((Map<?, ?>) getField(decoded, "directMap")).size(), 2);
+    Assert.assertEquals(getField(decoded, "directMap"), getField(expected, "directMap"));
+    Assert.assertEquals(getField(decoded, "nullableMap"), getField(expected, "nullableMap"));
+  }
+
+  @Test(groups = {"deserializationTest"})
+  public void shouldNotAdoptMapsOwnedByCustomFactory() throws IOException {
+    Utf8 key = new Utf8("key");
+    Utf8 value = new Utf8("value");
+    Map<Utf8, Utf8> entry = Collections.singletonMap(key, value);
+    Map<Utf8, Utf8> factoryMap = new HashMap<>();
+    DatumReaderCustomization customization = new DatumReaderCustomization.Builder()
+        .setNewMapOverrideFunc((old, size) -> factoryMap)
+        .build();
+
+    TestDecodedStringMaps input = new TestDecodedStringMaps();
+    input.put(0, entry);
+    TestDecodedStringMaps decoded =
+        decodedStringMapDeserializer().deserialize(null, specificDataAsDecoder(input), customization);
+
+    factoryMap.get(key).getBytes()[0] = 'X';
+    factoryMap.clear();
+    Assert.assertEquals(getField(decoded, "directMap"), entry);
   }
 
   @Test(groups = {"deserializationTest"})
@@ -262,13 +563,98 @@ public class FastSpecificDeserializerGeneratorTest {
     Assert.assertFalse(DecodedMapHandoff.isNormalizedEntry(new Utf8("key"), value));
   }
 
+  private URLClassLoader generatedClassLoaderWithoutHandoff(File output) throws IOException {
+    return new URLClassLoader(new URL[]{output.toURI().toURL()}, getClass().getClassLoader()) {
+      @Override
+      protected Class<?> loadClass(String name, boolean resolve) throws ClassNotFoundException {
+        if (DecodedMapHandoff.class.getName().equals(name)) {
+          throw new ClassNotFoundException(name);
+        }
+        return super.loadClass(name, resolve);
+      }
+    };
+  }
+
   private FastDeserializer<TestDecodedStringMaps> decodedStringMapDeserializer() {
     return mapDeserializer(TestDecodedStringMaps.SCHEMA$, TestDecodedStringMaps.SCHEMA$);
+  }
+
+  private FastDeserializer<MapHandoffRecord> mapHandoffRecordDeserializer() {
+    return new FastSpecificDeserializerGenerator<MapHandoffRecord>(MapHandoffRecord.SCHEMA$, MapHandoffRecord.SCHEMA$,
+        tempDir, classLoader, null, null).generateDeserializer();
   }
 
   private <T> FastDeserializer<T> mapDeserializer(Schema writer, Schema reader) {
     return new FastSpecificDeserializerGenerator<T>(writer, reader, mapTestDir, mapTestLoader, null, null)
         .generateDeserializer();
+  }
+
+  private static Map<Utf8, DecodedMapValue> decodedRecordMap(Map<Utf8, Utf8> strings) {
+    Map<Utf8, DecodedMapValue> records = new HashMap<>();
+    for (Utf8 key : strings.keySet()) {
+      DecodedMapValue value = new DecodedMapValue();
+      value.put(0, 42L);
+      records.put(key, value);
+    }
+    return records;
+  }
+
+  private static byte[] mapHandoffRecordBytes(Map<Utf8, Utf8> map, boolean nullableMapPresent)
+      throws IOException {
+    MapHandoffRecord input = new MapHandoffRecord();
+    input.put(0, map);
+    input.put(1, 42);
+    input.put(2, nullableMapPresent ? map : null);
+    input.put(3, decodedRecordMap(map));
+    return AvroCodecUtil.serializeBinary(input);
+  }
+
+  private static BinaryDecoder byteArrayDecoder(byte[] payload) {
+    return AvroCompatibilityHelper.newBinaryDecoder(payload, 0, payload.length, null);
+  }
+
+  private MapHandoffRecord decodeMapBlocks(Map<Utf8, Utf8> nullableMap, EncoderAction blocks) throws IOException {
+    byte[] payload = encode(encoder -> {
+      encoder.writeMapStart();
+      blocks.write(encoder);
+      encoder.writeMapEnd();
+      encoder.writeInt(42);
+      writeNullableUtf8Map(encoder, nullableMap);
+      writeUtf8Map(encoder, Collections.emptyMap());
+    });
+    return mapHandoffRecordDeserializer().deserialize(byteArrayDecoder(payload));
+  }
+
+  private interface EncoderAction {
+    void write(BinaryEncoder encoder) throws IOException;
+  }
+
+  private static byte[] encode(EncoderAction action) throws IOException {
+    ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+    BinaryEncoder encoder = AvroCompatibilityHelper.newBinaryEncoder(bytes, true, null);
+    action.write(encoder);
+    encoder.flush();
+    return bytes.toByteArray();
+  }
+
+  private static void writeNullableUtf8Map(BinaryEncoder encoder, Map<Utf8, Utf8> map) throws IOException {
+    encoder.writeIndex(map == null ? 1 : 0);
+    if (map == null) {
+      encoder.writeNull();
+    } else {
+      writeUtf8Map(encoder, map);
+    }
+  }
+
+  private static void writeUtf8Map(BinaryEncoder encoder, Map<Utf8, Utf8> entries) throws IOException {
+    encoder.writeMapStart();
+    encoder.setItemCount(entries.size());
+    for (Map.Entry<Utf8, Utf8> entry : entries.entrySet()) {
+      encoder.startItem();
+      encoder.writeString(entry.getKey());
+      encoder.writeString(entry.getValue());
+    }
+    encoder.writeMapEnd();
   }
 
   @Test(groups = {"deserializationTest"}, dataProvider = "SlowFastDeserializer")

@@ -367,6 +367,21 @@ public class FastDeserializerGenerator<T, U extends GenericData> extends FastDes
       result = null;
     }
 
+    JVar canAdoptMap = null;
+    if (result != null && !useGenericTypes && effectiveRecordReaderSchema.getFields().stream()
+        .anyMatch(field -> {
+          Schema.Field writerField = recordWriterSchema.getField(field.name());
+          return writerField != null && isAdoptableMap(writerField.schema()) && isAdoptableMap(field.schema());
+        }) && supportsDecodedMapHandoff(effectiveRecordReaderSchema)) {
+      canAdoptMap = methodBody.decl(codeModel.BOOLEAN, "$canAdoptMap",
+          JExpr.direct(VAR_NAME_FOR_REUSE).eq(JExpr._null())
+              .cand(customizationSupplier.get().eq(codeModel.ref(DatumReaderCustomization.class)
+                  .staticRef("DEFAULT_DATUM_READER_CUSTOMIZATION")))
+              // Caller-provided streams must not see the Utf8 arrays retained by a record.
+              .cand(codeModel.ref(DecodedMapHandoff.class).staticInvoke("isByteArrayDecoder")
+                  .arg(JExpr.direct(DECODER))));
+    }
+
     int fieldCount = 0;
     JBlock popMethodBody = methodBody;
     JMethod popMethod = null;
@@ -392,6 +407,10 @@ public class FastDeserializerGenerator<T, U extends GenericData> extends FastDes
         // even if recordAction.getShouldRead() == false we need to generate 'customization' argument for javac purposes
         invocation.arg(customizationSupplier.get());
         invocation.arg(JExpr.direct(DECODER));
+        if (canAdoptMap != null) {
+          popMethod.param(codeModel.BOOLEAN, canAdoptMap.name());
+          invocation.arg(canAdoptMap);
+        }
       }
       FieldAction action = seekFieldAction(recordAction.getShouldRead(), field, actionIterator);
       if (action.getSymbol() == END_SYMBOL) {
@@ -406,8 +425,12 @@ public class FastDeserializerGenerator<T, U extends GenericData> extends FastDes
         Schema.Field readerField = effectiveRecordReaderSchema.getField(field.name());
         readerFieldSchema = readerField.schema();
         final int readerFieldPos = readerField.pos();
-        putExpressionInRecord =
-            (block, expression) -> block.invoke(result, "put").arg(JExpr.lit(readerFieldPos)).arg(expression);
+        if (canAdoptMap != null && isAdoptableMap(field.schema()) && isAdoptableMap(readerFieldSchema)) {
+          putExpressionInRecord = new DecodedMapPut(result, readerFieldPos, JExpr.direct(canAdoptMap.name()));
+        } else {
+          putExpressionInRecord =
+              (block, expression) -> block.invoke(result, "put").arg(JExpr.lit(readerFieldPos)).arg(expression);
+        }
         if (useGenericTypes) {
           fieldSchemaVar = declareSchemaVar(readerField.schema(), readerField.name(),
               recordSchemaVar.invoke("getField").arg(field.name()).invoke("schema"));
@@ -457,6 +480,54 @@ public class FastDeserializerGenerator<T, U extends GenericData> extends FastDes
     exceptionFromMethodMap.put(method, schemaAssistant.getExceptionsFromStringable());
     schemaAssistant.setExceptionsFromStringable(exceptionsOnHigherLevel);
     updateActualExceptions(method);
+  }
+
+  private static final class DecodedMapPut implements BiConsumer<JBlock, JExpression> {
+    private final JExpression record;
+    private final int field;
+    private final JExpression mayAdopt;
+
+    private DecodedMapPut(JExpression record, int field, JExpression mayAdopt) {
+      this.record = record;
+      this.field = field;
+      this.mayAdopt = mayAdopt;
+    }
+
+    @Override
+    public void accept(JBlock block, JExpression value) {
+      block.invoke(record, "put").arg(JExpr.lit(field)).arg(value);
+    }
+  }
+
+  private boolean supportsDecodedMapHandoff(Schema recordSchema) {
+    try {
+      return Class.forName(DecodedMapHandoff.class.getName(), false, classLoader) == DecodedMapHandoff.class
+          && DecodedMapHandoff.isSupported(
+              Class.forName(AvroCompatibilityHelper.getSchemaFullName(recordSchema), false, classLoader));
+    } catch (ClassNotFoundException | SecurityException | LinkageError e) {
+      return false;
+    }
+  }
+
+  private boolean isAdoptableMap(Schema schema) {
+    if (schema.getType() == Schema.Type.UNION && schema.getTypes().size() == 2) {
+      Schema first = schema.getTypes().get(0);
+      Schema second = schema.getTypes().get(1);
+      if (first.getType() == Schema.Type.NULL) {
+        schema = second;
+      } else if (second.getType() == Schema.Type.NULL) {
+        schema = first;
+      }
+    }
+    if (schema.getType() != Schema.Type.MAP || schema.getProp(SchemaAssistant.KEY_CLASS_PROP) != null
+        || SchemaAssistant.STRING_TYPE_STRING.equals(schema.getProp(SchemaAssistant.STRING_PROP))) {
+      return false;
+    }
+    Schema valueSchema = schema.getValueType();
+    Schema.Type type = valueSchema.getType();
+    return (type == Schema.Type.STRING || type == Schema.Type.RECORD) && !logicalTypeEnabled(valueSchema)
+        && valueSchema.getProp(SchemaAssistant.CLASS_PROP) == null
+        && !SchemaAssistant.STRING_TYPE_STRING.equals(valueSchema.getProp(SchemaAssistant.STRING_PROP));
   }
 
   private void updateActualExceptions(JMethod method) {
@@ -1022,8 +1093,17 @@ public class FastDeserializerGenerator<T, U extends GenericData> extends FastDes
     }
 
     final JVar mapVar = action.getShouldRead() ? declareValueVar(name, effectiveMapReaderSchema, parentBody) : null;
+    final DecodedMapPut adoption = putMapIntoParent instanceof DecodedMapPut
+        ? (DecodedMapPut) putMapIntoParent : null;
     JVar chunkLen =
         parentBody.decl(codeModel.LONG, getUniqueName("chunkLen"), JExpr.direct(DECODER + ".readMapStart()"));
+    final JVar sizeHint = adoption == null ? null
+        : parentBody.decl(codeModel.LONG, getUniqueName("$mapSizeHint"), chunkLen);
+    final JVar oldMap = adoption == null ? null
+        : parentBody.decl(codeModel.ref(Object.class), getUniqueName("$oldMap"), reuseSupplier.get());
+    final JVar normalized = adoption == null ? null
+        : parentBody.decl(codeModel.BOOLEAN, getUniqueName("$mapIsNormalized"),
+            adoption.mayAdopt.cand(oldMap._instanceof(codeModel.ref(Map.class)).not()));
 
     JConditional conditional = parentBody._if(chunkLen.gt(JExpr.lit(0)));
     JBlock ifBlockForChunkLenCheck = conditional._then();
@@ -1032,7 +1112,8 @@ public class FastDeserializerGenerator<T, U extends GenericData> extends FastDes
       Function<JExpression, Consumer<JBlock>> invokeCustomizedMapFunc =
           sizeArg -> (block -> block.assign(mapVar,
               JExpr.cast(codeModel.ref(Map.class),
-                  customizationSupplier.get().invoke("getNewMapOverrideFunc").invoke("apply").arg(reuseSupplier.get()).arg(sizeArg))));
+                  customizationSupplier.get().invoke("getNewMapOverrideFunc").invoke("apply")
+                      .arg(oldMap == null ? reuseSupplier.get() : oldMap).arg(sizeArg))));
 
       invokeCustomizedMapFunc.apply(JExpr.cast(codeModel.INT, chunkLen)).accept(ifBlockForChunkLenCheck);
       invokeCustomizedMapFunc.apply(JExpr.lit(0)).accept(conditional._else());
@@ -1065,8 +1146,19 @@ public class FastDeserializerGenerator<T, U extends GenericData> extends FastDes
     BiConsumer<JBlock, JExpression> putValueInMap = null;
     Schema readerMapValueSchema = null;
     if (action.getShouldRead()) {
-      putValueInMap = (block, expression) -> block.invoke(mapVar, "put").arg(key).arg(expression);
-      readerMapValueSchema = effectiveMapReaderSchema.getValueType();
+      final Schema valueSchema = effectiveMapReaderSchema.getValueType();
+      putValueInMap = (block, expression) -> {
+        if (normalized != null) {
+          if (!(expression instanceof JVar)) {
+            expression = block.decl(schemaAssistant.classFromSchema(valueSchema),
+                getUniqueName("$mapValue"), expression);
+          }
+          block.assign(normalized, normalized.cand(codeModel.ref(DecodedMapHandoff.class)
+              .staticInvoke("isNormalizedEntry").arg(key).arg(expression)));
+        }
+        block.invoke(mapVar, "put").arg(key).arg(expression);
+      };
+      readerMapValueSchema = valueSchema;
     }
     if (SchemaAssistant.isComplexType(mapSchema.getValueType())) {
       String valueName = name + "Value";
@@ -1077,6 +1169,13 @@ public class FastDeserializerGenerator<T, U extends GenericData> extends FastDes
     }
     doLoop.body().assign(chunkLen, JExpr.direct(DECODER + ".mapNext()"));
     if (action.getShouldRead()) {
+      if (adoption != null) {
+        // A duplicate-heavy first block can leave a large table behind a small result.
+        parentBody = parentBody._if(normalized.not().cor(sizeHint.gt(mapVar.invoke("size")))
+            .cor(codeModel.ref(DecodedMapHandoff.class)
+            .staticInvoke("tryAdoptValidated").arg(adoption.record).arg(JExpr.lit(adoption.field))
+            .arg(mapVar).not()))._then();
+      }
       putMapIntoParent.accept(parentBody, mapVar);
     }
   }
